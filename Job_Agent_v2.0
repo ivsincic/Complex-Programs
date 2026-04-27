@@ -1,0 +1,219 @@
+"""
+Job Agent v2 — pretražuje oglase za elektrotehničkog inženjera
+na zadanim stranicama i šalje svježe oglase (zadnja 24h) na mail
+Potrebno instalirati: pip install anthropic tavily-python (već instalirano)
+"""
+
+import anthropic
+from tavily import TavilyClient
+from datetime import datetime
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+
+# ============================================================
+#  POSTAVKE — popuni ovo svojim podacima
+# ============================================================
+
+ANTHROPIC_API_KEY = "  "        # https://console.anthropic.com
+TAVILY_API_KEY    = "  " 
+
+GMAIL_USER        = "xyz@gmail.com"
+GMAIL_PASSWORD    = " "   # App Password (16 znakova bez razmaka)
+TVOJ_EMAIL        = ["xyz@gmail.com", "xyz@gmail.com"]
+
+# ============================================================
+
+UPIT = "elektrotehničar inženjer electrical engineer posao job"
+
+STRANICE = [
+    # Hrvatske
+    {"domena": "mojposao.hr",      "naziv": "MojPosao (HR)"},
+    {"domena": "nn.hr",            "naziv": "Narodne novine (HR)"},
+    {"domena": "hzz.hr",           "naziv": "HZZ Burza rada (HR)"},
+    {"domena": "posao.hr",         "naziv": "Posao.hr (HR)"},
+    {"domena": "njuskalo.hr",      "naziv": "Njuškalo (HR)"},
+    {"domena": "zaposlenje.hr",    "naziv": "Zaposlenje.hr (HR)"},
+    {"domena": "moj-posao.net",    "naziv": "Moj-posao.net (HR)"},
+    # Srpske
+    {"domena": "infostud.com",     "naziv": "Infostud (RS)"},
+    {"domena": "poslovi.infostud.com", "naziv": "Poslovi Infostud (RS)"},
+    # Bosanske
+    {"domena": "posao.ba",         "naziv": "Posao.ba (BA)"},
+    {"domena": "mojposao.ba",      "naziv": "MojPosao.ba (BA)"},
+    # Slovenska
+    {"domena": "mojedelo.com",     "naziv": "MojeDelo.com (SI)"},
+]
+
+BROJ_OGLASA_PO_STRANICI = 3
+
+
+def pretrazi_oglase() -> list[dict]:
+    """Pretraži svaku stranicu zasebno i vrati svježe oglase."""
+    print("Pretražujem oglase za posao (zadnja 24h)...")
+    client = TavilyClient(api_key=TAVILY_API_KEY)
+
+    svi_rezultati = []
+
+    for stranica in STRANICE:
+        print(f"  → {stranica['naziv']}...")
+        try:
+            rezultati = client.search(
+                query=UPIT,
+                search_depth="basic",
+                max_results=BROJ_OGLASA_PO_STRANICI,
+                include_domains=[stranica["domena"]],
+                days=3
+            )
+            pronadeni = rezultati.get("results", [])
+            for r in pronadeni:
+                svi_rezultati.append({
+                    "izvor":   stranica["naziv"],
+                    "domena":  stranica["domena"],
+                    "naslov":  r.get("title", ""),
+                    "url":     r.get("url", ""),
+                    "sadrzaj": r.get("content", "")[:600],
+                    "datum":   r.get("published_date", "")
+                })
+            print(f"     Pronašao {len(pronadeni)} oglasa.")
+        except Exception as e:
+            print(f"     Greška: {e}")
+
+    print(f"\nUkupno pronađeno: {len(svi_rezultati)} oglasa.")
+    return svi_rezultati
+
+
+def generiraj_izvjesce(oglasi: list[dict]) -> str:
+    """Pošalji Claude-u oglase i generiraj strukturirano izvješće."""
+    print("Generiram izvješće s Claude AI...")
+
+    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+    if not oglasi:
+        return "Danas nisu pronađeni novi oglasi za elektrotehničkog inženjera."
+
+    oglasi_tekst = ""
+    for i, o in enumerate(oglasi, 1):
+        oglasi_tekst += f"\n--- OGLAS {i} ({o['izvor']}) ---\n"
+        oglasi_tekst += f"Naslov: {o['naslov']}\n"
+        oglasi_tekst += f"URL: {o['url']}\n"
+        if o['datum']:
+            oglasi_tekst += f"Datum: {o['datum']}\n"
+        oglasi_tekst += f"Opis: {o['sadrzaj']}\n"
+
+    datum = datetime.now().strftime("%d.%m.%Y")
+
+    prompt = f"""Ti si asistent za traženje posla. Danas je {datum}.
+Analiziraj sljedeće oglase za posao elektrotehničkog inženjera i napravi pregledni popis.
+
+VAŽNA PRAVILA — OBAVEZNO SLIJEDI:
+1. IZBACI svaki oglas čiji je rok prijave već prošao (datum prijave manji od {datum})
+2. IZBACI sve što nije stvarni oglas (članci, vijesti, kategorije, stranice pretrage)
+3. Ako link sadrži "job-search", "pretraga", "category", "positions=", "page=" — dodaj ⚠️ Link nije direktan
+4. Provjeri pravopis u cijelom izvješću prije slanja
+5. Uključi SAMO aktivne oglase kojima rok prijave još nije prošao
+
+PRONAĐENI OGLASI:
+{oglasi_tekst}
+
+Napiši izvješće sa sljedećom strukturom:
+
+1. SAŽETAK (1 rečenica — koliko aktivnih oglasa pronađeno danas)
+
+2. HRVATSKA
+Za svaki aktivni oglas napiši:
+- **Naziv pozicije** — Tvrtka (ako poznato)
+- Lokacija (ako poznato)
+- Rok prijave (ako poznat)
+- Link
+- Kratki opis (1 rečenica)
+
+3. REGIJA (Srbija, Bosna, Slovenija)
+Za svaki aktivni oglas napiši:
+- **Naziv pozicije** — Tvrtka (ako poznato)
+- Lokacija / Država
+- Rok prijave (ako poznat)
+- Link
+- Kratki opis (1 rečenica)
+
+4. STRANICE BEZ AKTIVNIH OGLASA
+Kratko navedi koje stranice danas nisu imale aktivnih oglasa.
+
+Ako ne možeš verificirati datum oglasa, UKLJUČI ga u izvješće s napomenom "📅 Datum nije poznat — provjeri ručno".
+Izbaci SAMO oglase kojima je rok prijave JASNO prošao (datum manji od {datum}).
+Ako danas nema niti jednog oglasa, jasno napiši: "Danas nisu pronađeni novi aktivni oglasi."Budi konkretan, jasan i provjeri pravopis."""
+
+    odgovor = client.messages.create(
+        model="claude-haiku-4-5-20251001",
+        max_tokens=2000,
+        messages=[{"role": "user", "content": prompt}]
+    )
+
+    return odgovor.content[0].text
+
+
+def posalji_mail(izvjesce: str):
+    """Pošalji izvješće na email putem Gmaila."""
+    email = TVOJ_EMAIL
+    print(f"Šaljem izvješće na {email}...")
+
+    datum = datetime.now().strftime("%d.%m.%Y")
+    naslov = f"Novi oglasi — Elektrotehnika — {datum}"
+
+    html_sadrzaj = f"""
+    <html>
+    <body style="font-family: Arial, sans-serif; max-width: 700px; margin: auto; padding: 20px; color: #333;">
+        <h1 style="color: #1a1a2e; border-bottom: 2px solid #eee; padding-bottom: 10px;">
+            Novi oglasi za posao — Elektrotehnika
+        </h1>
+        <p style="color: #666; font-size: 14px;">
+            Datum pretrage: <strong>{datum}</strong> &nbsp;|&nbsp; 
+            Pretražene stranice: <strong>{len(STRANICE)}</strong>
+        </p>
+        <hr style="border: none; border-top: 1px solid #eee; margin: 20px 0;">
+        <div style="line-height: 1.8; font-size: 15px;">
+            {izvjesce.replace(chr(10), '<br>')}
+        </div>
+        <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
+        <p style="color: #999; font-size: 12px;">
+            Automatski generirao Job Agent v2 &mdash; powered by Claude AI + Tavily Search<br>
+            Pretražene stranice: {', '.join([s['naziv'] for s in STRANICE])}
+        </p>
+    </body>
+    </html>
+    """
+
+    poruka = MIMEMultipart("alternative")
+    poruka["Subject"] = naslov
+    poruka["From"]    = GMAIL_USER
+    poruka["To"]      = ", ".join(email) if isinstance(email, list) else email
+    poruka.attach(MIMEText(html_sadrzaj, "html"))
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+        server.login(GMAIL_USER, GMAIL_PASSWORD)
+        for adresa in (email if isinstance(email, list) else [email]):
+            server.sendmail(GMAIL_USER, adresa, poruka.as_string())
+
+    print("Mail uspješno poslan!")
+
+
+def pokreni_agenta():
+    """Glavna funkcija."""
+    print("=" * 50)
+    print("JOB AGENT v2 — START")
+    print("=" * 50)
+
+    oglasi = pretrazi_oglase()
+    izvjesce = generiraj_izvjesce(oglasi)
+
+    print("\n" + "=" * 50)
+    print("GENERIRANO IZVJEŠĆE:")
+    print("=" * 50)
+    print(izvjesce)
+
+    posalji_mail(izvjesce)
+    print("\nAgent završio s radom.")
+
+
+if __name__ == "__main__":
+    pokreni_agenta() #
